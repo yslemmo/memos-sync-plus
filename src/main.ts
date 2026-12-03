@@ -2,14 +2,17 @@ import { App, Modal, Notice, Plugin, PluginSettingTab, Setting, TFile, TFolder, 
 import { MemosClient } from './client';
 import { SyncEngine } from './sync';
 import { DEFAULT_SETTINGS, emptyState } from './types';
-import type { ClockFormat, PreviewResult } from './sync';
-import type { Settings, SyncReport, SyncState, Transport, VaultIO, HistoryEntry, RetrySpec } from './types';
+import type { ClockFormat, PreviewResult, RemoteSnapshot } from './sync';
+import type { Settings, SyncReport, SyncState, Transport, VaultIO, HistoryEntry, RetrySpec, JournalTarget } from './types';
 import { serverBase, stableHash, vaultPath } from './utils';
 import { validateBodyTemplate, TEMPLATE_VARIABLES } from './render';
 import { rewriteLocalAttachmentPath } from './attachments';
+import { journalDay, journalSettings } from './journal';
+import { PreviewVault } from './preview';
 
 interface StoredData { settings: Settings; states: Record<string, SyncState>; history: HistoryEntry[] }
 interface DailyOptions { folder?: string; format?: string; template?: string }
+interface JournalRun extends JournalTarget { snapshot?: RemoteSnapshot; attachments?: Record<string, string> }
 interface AppInternals {
   setting?: { open(): void; openTabById(id: string): void };
   internalPlugins?: { getPluginById(id: string): { enabled?: boolean; instance?: { options?: DailyOptions } } | undefined };
@@ -58,6 +61,16 @@ export default class MemosSyncPlugin extends Plugin {
     this.status.addClass('memos-sync-status');
     this.registerDomEvent(this.status, 'click', () => this.showReport());
     this.addRibbonIcon('refresh-cw', '同步 Memos', () => { void this.sync(); });
+    this.addRibbonIcon('calendar-plus', '将当天 Memos 附加到当前日记', () => { void this.syncCurrentJournal(); });
+    this.addCommand({ id: 'append-current-journal', name: '将当天 Memos 附加到当前 Journal 日记', checkCallback: checking => {
+      try {
+        const file = this.app.workspace.getActiveFile();
+        if (!file) return false;
+        journalDay(file.path, this.settings);
+        if (!checking) void this.syncCurrentJournal();
+        return true;
+      } catch { return false; }
+    } });
     this.addCommand({ id: 'sync', name: '立即同步 Memos', callback: () => { void this.sync(); } });
     this.addCommand({ id: 'force-sync', name: '全量同步所有 Memos', callback: () => { void this.sync(true); } });
     this.addCommand({ id: 'preview', name: '预览 Memos 同步', callback: () => { void this.previewSync(); } });
@@ -99,18 +112,45 @@ export default class MemosSyncPlugin extends Plugin {
     this.history = this.history.slice(0, Math.max(1, Math.min(200, this.settings.historyLimit || 50)));
     await this.saveData({ settings: this.settings, states: this.states, history: this.history });
   }
-  private context() {
-    const settings = this.effectiveSettings();
-    const key = stableHash(JSON.stringify([serverBase(settings.serverUrl), settings.creator, settings.mode, settings.syncFolder, settings.dateFormat]));
+  private context(journal?: JournalTarget) {
+    const settings = journal ? journalSettings(this.settings) : this.effectiveSettings();
+    if (journal && this.settings.mode === 'daily') {
+      const primary = this.effectiveSettings();
+      if (primary.syncFolder === settings.syncFolder && primary.dateFormat === settings.dateFormat) throw new Error('主同步已经按天写入同一 Journal 目录，请使用原有日记同步，或将主保存方式设为独立笔记后再附加。');
+    }
+    const identity = [serverBase(settings.serverUrl), settings.creator, settings.mode, settings.syncFolder, settings.dateFormat];
+    const key = stableHash(JSON.stringify(journal ? [...identity, 'journal'] : identity));
     return { settings, key, engine: new SyncEngine(this.vaultIO(), new MemosClient(settings, this.transport), dates) };
   }
-  async previewSync(force = false): Promise<void> {
+  async syncCurrentJournal(preview = false): Promise<void> {
+    try {
+      const file = this.app.workspace.getActiveFile();
+      if (!file) throw new Error('请先打开要附加 Memos 的 Journal 日记。');
+      const path = file.path;
+      const day = journalDay(path, this.settings);
+      if (preview) await this.previewSync(false, { path });
+      else await this.sync(false, day, false, undefined, undefined, { path });
+    } catch (error) { new Notice(error instanceof Error ? error.message : '无法识别当前日记', 8000); }
+  }
+  async previewSync(force = false, journal?: JournalTarget): Promise<void> {
     if (this.busy || !this.active) { new Notice('Memos 正在处理，请稍候。'); return; }
     this.busy = true;
     try {
-      const ctx = this.context();
-      const result = await ctx.engine.preview(ctx.settings, this.states[ctx.key] ?? emptyState(), { force });
-      if (this.active) new PreviewModal(this.app, result, () => { void this.sync(force); }).open();
+      const ctx = this.context(journal);
+      const day = journal?.path ? journalDay(journal.path, this.settings) : undefined;
+      const overlay = new PreviewVault(this.vaultIO());
+      const result = await ctx.engine.preview(ctx.settings, this.states[ctx.key] ?? emptyState(), { force, day, journal }, overlay);
+      if (!journal && this.settings.journalEnabled) {
+        const extra = this.context({});
+        const addition = await extra.engine.preview(extra.settings, this.states[extra.key] ?? emptyState(), { force, journal: {}, snapshot: result.snapshot, attachments: result.state.attachments }, overlay);
+        result.changes.push(...addition.changes);
+        for (const key of ['selected', 'written', 'unchanged', 'downloaded', 'removed', 'renamed'] as const) result.report[key] += addition.report[key];
+        result.report.conflicts.push(...addition.report.conflicts);
+        result.report.warnings.push(...addition.report.warnings);
+        result.report.failures.push(...addition.report.failures);
+        result.report.processedMemoIds.push(...addition.report.processedMemoIds);
+      }
+      if (this.active) new PreviewModal(this.app, result, () => { void this.sync(force, day, false, undefined, undefined, journal); }).open();
     } catch (error) { new Notice(error instanceof Error ? error.message : '预览失败', 8000); }
     finally { this.busy = false; }
   }
@@ -122,9 +162,9 @@ export default class MemosSyncPlugin extends Plugin {
   async retryHistory(entry: HistoryEntry): Promise<void> {
     try {
       if (entry.resolved) { new Notice('该记录已重试，请查看最新同步历史。'); return; }
-      const ctx = this.context();
+      const ctx = this.context(entry.retry.journal);
       if (ctx.key !== entry.scopeKey) throw new Error('此历史记录属于其他服务器或同步目录，请切回对应配置后重试。');
-      await this.sync(entry.retry.full ? Boolean(entry.retry.force) : true, entry.retry.full ? entry.retry.day : undefined, false, entry.retry, entry.id);
+      await this.sync(entry.retry.full ? Boolean(entry.retry.force) : true, entry.retry.full || entry.retry.journal?.path ? entry.retry.day : undefined, false, entry.retry, entry.id, entry.retry.journal);
     } catch (error) { new Notice(error instanceof Error ? error.message : '重试失败', 8000); }
   }
   private addHistory(entry: HistoryEntry, originId?: string): void {
@@ -236,23 +276,26 @@ export default class MemosSyncPlugin extends Plugin {
     } catch (error) { new Notice(error instanceof Error ? error.message : '连接失败', 8000); }
     finally { this.busy = false; }
   }
-  async sync(force = false, day?: string, automatic = false, retry?: RetrySpec, originId?: string): Promise<void> {
+  async sync(force = false, day?: string, automatic = false, retry?: RetrySpec, originId?: string, journal?: JournalRun): Promise<void> {
     if (this.busy || !this.active) { if (!automatic) new Notice('Memos 正在同步，请稍候。'); return; }
     if (automatic && (!this.settings.serverUrl || !this.settings.token)) return;
     this.busy = true;
     const started = new Date().toISOString();
-    const mode: HistoryEntry['mode'] = retry ? 'retry' : day ? 'day' : force ? 'force' : 'sync';
+    const mode: HistoryEntry['mode'] = retry ? 'retry' : journal ? 'journal' : day ? 'day' : force ? 'force' : 'sync';
     const id = `${Date.now()}-${stableHash(`${started}-${this.history.length}-${Math.random()}`)}`;
     let scopeKey = '', recorded = false;
+    let followup: JournalRun | undefined;
     this.status.setText('Memos：同步中…');
     try {
-      const ctx = this.context(); scopeKey = ctx.key;
-      const result = await ctx.engine.run(ctx.settings, this.states[ctx.key] ?? emptyState(), { force, day, memoIds: retry && !retry.full ? retry.memoIds : undefined, expectedScope: retry?.scope });
+      const ctx = this.context(journal); scopeKey = ctx.key;
+      const result = await ctx.engine.run(ctx.settings, this.states[ctx.key] ?? emptyState(), { force, day, memoIds: retry && !retry.full ? retry.memoIds : undefined, expectedScope: retry?.scope,
+        journal, snapshot: journal?.snapshot, attachments: journal?.attachments });
       if (!this.active) return;
       this.states[ctx.key] = result.state;
       this.lastReport = result.report;
       const r = result.report;
-      this.lastMessage = `读取 ${r.fetched} 条，本次范围 ${r.selected} 条；更新 ${r.written} 个文件，重命名 ${r.renamed} 个，未变 ${r.unchanged} 个，下载 ${r.downloaded} 个附件。`;
+      this.lastMessage = `${journal ? `Journal${day ? `（${day}）` : ''}：` : ''}读取 ${r.fetched} 条，本次范围 ${r.selected} 条；更新 ${r.written} 个文件，重命名 ${r.renamed} 个，未变 ${r.unchanged} 个，下载 ${r.downloaded} 个附件。`;
+      if (journal?.path && !r.selected && !r.written) this.lastMessage += ' 当天没有可同步的 Memos，日记未添加空白区域。';
       const issues = r.conflicts.length + r.warnings.length;
       const failedIds = [...new Set(r.failures.flatMap(f => f.memoIds))];
       const completed = new Set(r.processedMemoIds.filter(id => !failedIds.includes(id)));
@@ -264,9 +307,10 @@ export default class MemosSyncPlugin extends Plugin {
         } else if (!issues && force && !day && !retry) previous.resolved = true;
       }
       this.addHistory({ id, started, ended: new Date().toISOString(), scopeKey, mode, status: issues ? 'partial' : 'success', message: this.lastMessage,
-        report: r, retry: { full: Boolean(issues && !failedIds.length), memoIds: failedIds, force, day, scope: result.state.scope } }, originId);
+        report: r, retry: { full: Boolean(issues && !failedIds.length), memoIds: failedIds, force, day, scope: result.state.scope, journal: journal ? { path: journal.path } : undefined } }, originId);
       recorded = true;
       await this.persist();
+      if (!journal && !day && !retry && this.settings.journalEnabled) followup = { snapshot: result.snapshot, attachments: result.state.attachments };
       this.status.setText(issues ? `Memos：${issues} 项待处理` : `Memos：${moment().format('HH:mm')} 已同步`);
       if (!automatic || issues) new Notice(`${this.lastMessage}${issues ? `\n有 ${issues} 项待处理，点击状态栏查看详情。` : ''}`, 8000);
     } catch (error) {
@@ -274,7 +318,7 @@ export default class MemosSyncPlugin extends Plugin {
       this.lastMessage = error instanceof Error ? error.message : '同步失败';
       if (!recorded && this.active) {
         this.addHistory({ id, started, ended: new Date().toISOString(), scopeKey, mode, status: 'failed', message: this.lastMessage,
-          retry: { full: retry ? retry.full : true, memoIds: retry?.memoIds ?? [], force, day, scope: retry?.scope || this.states[scopeKey]?.scope } }, originId);
+          retry: { full: retry ? retry.full : true, memoIds: retry?.memoIds ?? [], force, day, scope: retry?.scope || this.states[scopeKey]?.scope, journal: journal ? { path: journal.path } : undefined } }, originId);
         try { await this.persist(); } catch { this.lastMessage += '；无法保存同步历史。'; }
       } else if (recorded) {
         const entry = this.history.find(h => h.id === id);
@@ -282,6 +326,7 @@ export default class MemosSyncPlugin extends Plugin {
       }
       if (this.active) { this.status.setText('Memos：同步失败'); new Notice(this.lastMessage, 8000); }
     } finally { this.busy = false; }
+    if (followup && this.active && this.settings.journalEnabled) await this.sync(force, undefined, automatic, undefined, undefined, followup);
   }
   showReport(): void { new ReportModal(this.app, this.lastMessage, this.lastReport, () => { void this.retryLastFailures(); }).open(); }
   showHistory(): void { new HistoryModal(this.app, this).open(); }
@@ -337,7 +382,7 @@ class HistoryModal extends Modal {
   onOpen(): void {
     this.contentEl.empty(); this.contentEl.createEl('h2', { text: 'Memos 同步历史' });
     if (!this.plugin.history.length) this.contentEl.createEl('p', { text: '尚无同步历史。预览不会计入同步历史。' });
-    const modes = { sync: '普通同步', force: '全量同步', day: '当前日记', retry: '失败重试' };
+    const modes = { sync: '普通同步', force: '全量同步', day: '当前日记', retry: '失败重试', journal: 'Journal 日记附加' };
     const statuses = { success: '成功', partial: '有待处理项', failed: '失败' };
     for (const entry of this.plugin.history) {
       this.contentEl.createEl('h3', { text: `${moment(entry.started).format('YYYY-MM-DD HH:mm:ss')} · ${modes[entry.mode]} · ${statuses[entry.status]}${entry.resolved ? '（已处理）' : ''}` });
@@ -433,6 +478,14 @@ class MemosSyncSettingsTab extends PluginSettingTab {
     toggle('includeSourceLink', '显示 Memos 来源链接', '方便从 Obsidian 打开原始记录。');
     toggle('newestFirst', '较新的记录在上方', '关闭后按时间从早到晚排列。');
     toggle('noteProperties', '添加笔记属性', '独立笔记添加 Memos ID、创建时间、更新时间、来源、创建者与标签。保留已有自定义属性，标签合并；日记汇总模式不添加单条记录属性。');
+    section('Journal 日记附加');
+    toggle('journalEnabled', '自动附加到 Journal 日记', '默认关闭。开启后，普通、定时、启动及全量同步也会更新范围内已存在的 Journal 日记；关闭时仍可使用下面的手动按钮。');
+    text('journalFolder', 'Journal 日记目录', '已有日记所在的库内目录，不会自动创建日记；留空表示库根目录。', 'Journal', value => vaultPath(value, true));
+    text('journalDateFormat', 'Journal 日记日期格式', '根据当前日记的相对路径识别日期，例如 YYYY-MM-DD 或 YYYY/MM/YYYY-MM-DD。按设备本地时区归属 Memos。', 'YYYY-MM-DD', value => { journalSettings({ ...p.settings, journalDateFormat: value }); });
+    text('journalHeading', 'Journal 附加区域标题', '首次附加在文末，以后更新原区域；区域外的日记内容和属性保留。', '当天 Memos', value => { if (!value || /[\r\n]/.test(value)) throw new Error('标题不能为空或包含换行。'); });
+    new Setting(el).setName('当前日记').setDesc('先打开一篇 Journal 日记，再点击按钮；按文件名所属日期拉取，不受最近同步天数限制。无需开启自动附加。')
+      .addButton(b => b.setButtonText('预览当前日记').onClick(() => { void p.syncCurrentJournal(true); }))
+      .addButton(b => b.setButtonText('同步当前日记').onClick(() => { void p.syncCurrentJournal(); }));
     section('正文模板');
     new Setting(el).setName('自定义正文模板').setDesc('留空使用原有样式。需要 {{content}}；包含 {{attachments}} 时将附件单独放到该位置。模板适用于每条记录，不执行脚本。').addTextArea(t => {
       t.setValue(p.settings.bodyTemplate); t.inputEl.rows = 10; t.inputEl.cols = 45;

@@ -6,6 +6,10 @@ export interface Settings {
   syncFolder: string;
   mode: 'daily' | 'individual';
   followDailyNotes: boolean;
+  journalEnabled: boolean;
+  journalFolder: string;
+  journalDateFormat: string;
+  journalHeading: string;
   dateFormat: string;
   fileNameFormat: 'id' | 'created' | 'updated' | 'title';
   heading: string;
@@ -29,6 +33,7 @@ export interface Settings {
 export const DEFAULT_SETTINGS: Settings = {
   serverUrl: '', token: '', apiMode: 'modern', creator: '',
   syncFolder: 'Memos', mode: 'daily', followDailyNotes: false,
+  journalEnabled: false, journalFolder: 'Journal', journalDateFormat: 'YYYY-MM-DD', journalHeading: '当天 Memos',
   dateFormat: 'YYYY-MM-DD', fileNameFormat: 'id', heading: 'Memos', templatePath: '',
   bodyTemplate: '', noteProperties: true, historyLimit: 50,
   downloadAttachments: true, attachmentFolder: 'Memos/attachments', maxAttachmentMB: 50,
@@ -75,9 +80,10 @@ export interface SyncReport {
 }
 export interface SyncFailure { kind: 'attachment' | 'note' | 'rename' | 'conflict'; memoIds: string[]; message: string; path?: string; attachmentId?: string }
 export interface PreviewChange { action: 'create' | 'update' | 'rename' | 'attachment' | 'backup' | 'remove'; path: string; from?: string; memoId?: string }
-export interface RetrySpec { full: boolean; memoIds: string[]; force?: boolean; day?: string; scope?: string }
+export interface JournalTarget { path?: string }
+export interface RetrySpec { full: boolean; memoIds: string[]; force?: boolean; day?: string; scope?: string; journal?: JournalTarget }
 export interface HistoryEntry {
-  id: string; started: string; ended: string; mode: 'sync' | 'force' | 'day' | 'retry';
+  id: string; started: string; ended: string; mode: 'sync' | 'force' | 'day' | 'retry' | 'journal';
   scopeKey: string; status: 'success' | 'partial' | 'failed'; message: string;
   report?: SyncReport; retry: RetrySpec;
   resolved?: boolean;

@@ -1,6 +1,6 @@
 import { MemosClient } from './client';
 import { managedBody, renderMemo, replaceManaged, validateBodyTemplate } from './render';
-import type { Memo, Settings, SyncReport, SyncState, VaultIO, PreviewChange } from './types';
+import type { Memo, Settings, SyncReport, SyncState, VaultIO, PreviewChange, JournalTarget } from './types';
 import { emptyState } from './types';
 import { individualFilename } from './filename';
 import { rewriteAttachmentReferences, rewriteLocalAttachmentPath } from './attachments';
@@ -10,19 +10,20 @@ import type { NoteProperties } from './properties';
 import { ensureFolder, joinPath, linkLabel, linkTarget, parentFolder, safeFilename, stableHash, vaultPath } from './utils';
 
 export interface ClockFormat { date(iso: string, format: string): string; time(iso: string): string; hour(iso: string): number }
-export interface SyncOptions { force?: boolean; day?: string; memoIds?: string[]; expectedScope?: string }
-export interface SyncResult { state: SyncState; report: SyncReport }
+export interface RemoteSnapshot { creator: string; memos: Memo[] }
+export interface SyncOptions { force?: boolean; day?: string; memoIds?: string[]; expectedScope?: string; journal?: JournalTarget; snapshot?: RemoteSnapshot; attachments?: Record<string, string> }
+export interface SyncResult { state: SyncState; report: SyncReport; snapshot: RemoteSnapshot }
 export interface PreviewResult extends SyncResult { changes: PreviewChange[] }
 
 export class SyncEngine {
   constructor(private io: VaultIO, private client: MemosClient, private dates: ClockFormat, private now = () => new Date(), private dryRun = false) {}
-  async preview(settings: Settings, previous: SyncState, options: SyncOptions = {}): Promise<PreviewResult> {
-    const overlay = new PreviewVault(this.io);
+  async preview(settings: Settings, previous: SyncState, options: SyncOptions = {}, overlay = new PreviewVault(this.io)): Promise<PreviewResult> {
+    const start = overlay.changes.length;
     const result = await new SyncEngine(overlay, this.client, this.dates, this.now, true).run(settings, previous, options);
     if (previous.scope === result.state.scope) for (const [id, tracked] of Object.entries(previous.memos)) {
       if (!result.state.memos[id]) overlay.changes.push({ action: 'remove', path: tracked.path, memoId: id });
     }
-    return { ...result, changes: overlay.changes };
+    return { ...result, changes: overlay.changes.slice(start) };
   }
   async run(settings: Settings, previous: SyncState, options: SyncOptions = {}): Promise<SyncResult> {
     validateBodyTemplate(settings.bodyTemplate ?? '');
@@ -30,12 +31,16 @@ export class SyncEngine {
     if (!settings.heading.trim() || /[\r\n]/.test(settings.heading)) throw new Error('同步标题不能为空或包含换行。');
     if (!Number.isInteger(settings.daysLimit) || settings.daysLimit < 0) throw new Error('同步天数必须是大于等于 0 的整数。');
     if (!Number.isFinite(settings.maxAttachmentMB) || settings.maxAttachmentMB < 1) throw new Error('附件大小限制必须大于等于 1 MB。');
-    const creator = await this.client.resolveCreator();
-    const scope = stableHash(JSON.stringify([this.client.base, creator, settings.mode, settings.syncFolder, settings.dateFormat]));
+    if (options.journal?.path && (!options.day || options.journal.path !== joinPath(settings.syncFolder, `${options.day}.md`) || !await this.io.exists(options.journal.path))) {
+      throw new Error('当前日记已移动、删除或不符合 Journal 日期格式，请重新打开后再同步。');
+    }
+    const creator = options.snapshot?.creator ?? await this.client.resolveCreator();
+    const identity = [this.client.base, creator, settings.mode, settings.syncFolder, settings.dateFormat];
+    const scope = stableHash(JSON.stringify(options.journal ? [...identity, 'journal'] : identity));
     if (options.expectedScope && scope !== options.expectedScope) throw new Error('当前 Memos 用户与失败记录不同，请切回原账户后重试。');
     const original = previous.scope === scope ? previous : { ...emptyState(), scope };
     const old: SyncState = { ...original, memos: { ...original.memos }, blocks: { ...original.blocks }, properties: { ...original.properties }, attachments: { ...original.attachments } };
-    const state: SyncState = { ...old, memos: { ...old.memos }, blocks: { ...old.blocks }, properties: { ...old.properties }, attachments: { ...old.attachments } };
+    const state: SyncState = { ...old, memos: { ...old.memos }, blocks: { ...old.blocks }, properties: { ...old.properties }, attachments: { ...options.attachments, ...old.attachments } };
     const remaps = new Map<string, string>();
     const report: SyncReport = { fetched: 0, selected: 0, written: 0, unchanged: 0, conflicts: [], warnings: [], downloaded: 0, removed: 0, renamed: 0, failures: [], processedMemoIds: [] };
     const start = this.now();
@@ -45,10 +50,19 @@ export class SyncEngine {
     cutoff.setDate(cutoff.getDate() - Math.max(0, settings.daysLimit - 1));
     const inRange = (iso: string) => options.day ? this.dates.date(iso, settings.dateFormat) === options.day
       : options.force || settings.daysLimit === 0 || new Date(iso).getTime() >= cutoff.getTime();
-    const all = await this.client.listAll(creator);
+    const all = options.snapshot?.memos ?? await this.client.listAll(creator);
     report.fetched = all.length;
     const targets = options.memoIds ? new Set(options.memoIds) : undefined;
-    const selected = all.filter(m => inRange(m.created) && (!targets || targets.has(m.id)));
+    const selected: Memo[] = [];
+    for (const memo of all.filter(m => inRange(m.created) && (!targets || targets.has(m.id)))) {
+      if (options.journal) {
+        const path = joinPath(settings.syncFolder, `${this.dates.date(memo.created, settings.dateFormat)}.md`);
+        if (!await this.io.exists(path)) continue;
+        // Confirm the destination is a readable note before downloading any attachments.
+        await this.io.read(path);
+      }
+      selected.push(memo);
+    }
     report.selected = selected.length;
     report.processedMemoIds = selected.map(m => m.id);
     const selectedIds = new Set(selected.map(m => m.id));
@@ -78,6 +92,7 @@ export class SyncEngine {
     }
     for (const [id, tracked] of Object.entries(old.memos)) {
       if (!inRange(tracked.created) || (targets && !targets.has(id))) continue;
+      if (options.journal && !await this.io.exists(tracked.path)) continue;
       if (!selectedIds.has(id) && settings.mirrorDeletions) { removedIds.add(id); touched.add(tracked.path); }
     }
     const merged = { ...old.memos };
@@ -111,7 +126,7 @@ export class SyncEngine {
         const props = metadata.get(path);
         const expected = old.blocks[path];
         const alternative = expected === undefined ? undefined : remap(expected);
-        const outcome = await this.writeNote(path, body, scope, expected, settings, report, props, old.properties?.[path], alternative);
+        const outcome = await this.writeNote(path, body, scope, expected, settings, report, props, old.properties?.[path], alternative, Boolean(options.journal));
         if (outcome) {
           state.blocks[path] = body; committed.add(path);
           if (props) state.properties![path] = propertySignature(props);
@@ -129,7 +144,7 @@ export class SyncEngine {
       if (committed.has(old.memos[id].path)) { delete state.memos[id]; report.removed++; report.processedMemoIds.push(id); }
     }
     if (!report.conflicts.length && !report.warnings.length) state.lastSuccess = start.toISOString();
-    return { state, report };
+    return { state, report, snapshot: { creator, memos: all } };
   }
   private async relocateMemo(id: string, path: string, scope: string, old: SyncState, state: SyncState, settings: Settings, report: SyncReport): Promise<boolean> {
     const tracked = old.memos[id], source = tracked.path;
@@ -216,9 +231,10 @@ export class SyncEngine {
     const attachments = extras.join('\n\n');
     return { content: separate ? content : content + (attachments ? `\n\n${attachments}` : ''), attachments: separate ? attachments : '' };
   }
-  private async writeNote(path: string, body: string, scope: string, expected: string | undefined, settings: Settings, report: SyncReport, props?: NoteProperties, expectedProps?: string, renamedExpected?: string): Promise<boolean> {
+  private async writeNote(path: string, body: string, scope: string, expected: string | undefined, settings: Settings, report: SyncReport, props?: NoteProperties, expectedProps?: string, renamedExpected?: string, journal = false): Promise<boolean> {
     const decorate = (note: string) => props ? mergeProperties(note, props) : note;
     if (!await this.io.exists(path)) {
+      if (journal) throw new Error('日记已移动或删除，未重新创建文件。');
       if (!body) { report.unchanged++; return true; }
       let template = '';
       if (settings.templatePath.trim()) {
@@ -235,7 +251,7 @@ export class SyncEngine {
     const current = managedBody(snapshot, scope);
     const currentProps = props ? managedProperties(snapshot) : null;
     const desiredProps = props ? propertySignature(props) : null;
-    const next = decorate(replaceManaged(snapshot, scope, body, settings.heading.trim()));
+    const next = decorate(replaceManaged(snapshot, scope, body, settings.heading.trim(), journal));
     if (current === body && (!props || next === snapshot)) { report.unchanged++; return true; }
     const changedLocally = (current !== body && (expected === undefined ? current !== null : current !== expected && current !== renamedExpected)) ||
       Boolean(props && currentProps !== desiredProps && (expectedProps === undefined ? currentProps !== null : currentProps !== expectedProps));
@@ -251,7 +267,7 @@ export class SyncEngine {
     await this.io.process(path, note => {
       // The atomic Vault.process callback rechecks the region after attachments and backups complete.
       if (managedBody(note, scope) !== current || (props && managedProperties(note) !== currentProps)) { conflict = true; return note; }
-      return decorate(replaceManaged(note, scope, body, settings.heading.trim()));
+      return decorate(replaceManaged(note, scope, body, settings.heading.trim(), journal));
     });
     if (conflict) { report.conflicts.push(path); return false; }
     report.written++; return true;

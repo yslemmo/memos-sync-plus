@@ -62,13 +62,17 @@ function insertionPoint(note: string, heading: string): number {
   }
   return level ? note.length : -1;
 }
-export function replaceManaged(note: string, scope: string, body: string, heading: string): string {
+export function replaceManaged(note: string, scope: string, body: string, heading: string, append = false): string {
   const { start, end } = markers(scope);
   const existing = managedBody(note, scope);
   const block = `${start}\n${body}\n${end}`;
   if (existing !== null) {
     const a = note.indexOf(start), b = note.indexOf(end) + end.length;
     return note.slice(0, a) + block + note.slice(b);
+  }
+  if (append) {
+    const separator = !note || note.endsWith('\n\n') ? '' : note.endsWith('\n') ? '\n' : '\n\n';
+    return `${note}${separator}## ${heading}\n\n${block}\n`;
   }
   const point = insertionPoint(note, heading);
   if (point >= 0) return note.slice(0, point).trimEnd() + `\n\n${block}\n\n` + note.slice(point);

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import MemosSyncPlugin from '../src/main';
-import { Plugin, requestUrl, TFile, TFolder } from './obsidian-mock';
+import { Modal, Plugin, requestUrl, TFile, TFolder } from './obsidian-mock';
 import { rewriteLocalAttachmentPath } from '../src/attachments';
 import { MemoryVault, rawMemo, response, settings } from './helpers';
 
@@ -217,6 +217,130 @@ describe('Obsidian plugin integration', () => {
     listeners.forEach(callback => callback(file, before));
     requestUrl.mockClear(); await plugin.sync();
     expect(plugin.lastReport?.conflicts).toEqual([]); expect(plugin.lastReport?.downloaded).toBe(0); expect(requestUrl).toHaveBeenCalledTimes(1);
+    plugin.onunload();
+  });
+  it('keeps Journal untouched by default, including a regular automatic sync', async () => {
+    const io = new MemoryVault(), plugin = new MemosSyncPlugin(appFor(io) as any, {} as any);
+    io.files.set('Journal/2026-10-13.md', '# 我的日记\n');
+    (plugin as unknown as Plugin).data = { settings: settings({ mode: 'individual' }), states: {} };
+    requestUrl.mockResolvedValue(response({ memos: [rawMemo()] }));
+    await plugin.onload(); await plugin.sync(false, undefined, true);
+    expect(plugin.settings.journalEnabled).toBe(false);
+    expect(io.files.get('Journal/2026-10-13.md')).toBe('# 我的日记\n');
+    expect(plugin.history).toHaveLength(1); expect(Object.keys(plugin.states)).toHaveLength(1);
+    plugin.onunload();
+  });
+  it('manually appends to the current historical Journal with the automatic switch off', async () => {
+    const io = new MemoryVault(), app = appFor(io), path = 'Journal/2026-01-03.md';
+    io.files.set(path, '# 老日记\n'); app.workspace.getActiveFile = () => new TFile(path);
+    const plugin = new MemosSyncPlugin(app as any, {} as any);
+    (plugin as unknown as Plugin).data = { settings: settings({ mode: 'individual', daysLimit: 1 }), states: {} };
+    requestUrl.mockResolvedValue(response({ memos: [rawMemo('old', { createTime: '2026-01-03T04:00:00Z' }), rawMemo('today')] }));
+    await plugin.onload(); await plugin.syncCurrentJournal();
+    expect(io.files.get(path)).toContain('Memo old'); expect(io.files.get(path)).not.toContain('Memo today');
+    expect([...io.files.keys()]).toEqual([path]);
+    expect(plugin.history[0]).toMatchObject({ mode: 'journal', status: 'success', retry: { day: '2026-01-03', journal: { path } } });
+    const writes = io.writes; await plugin.syncCurrentJournal(); expect(io.writes).toBe(writes);
+    plugin.onunload();
+  });
+  it('only enables the Journal command for valid date files and exposes a real settings button', async () => {
+    const app = appFor(), plugin = new MemosSyncPlugin(app as any, {} as any);
+    const ribbon = vi.spyOn(plugin, 'addRibbonIcon');
+    await plugin.onload();
+    const command = (plugin as unknown as Plugin).commands['append-current-journal'];
+    expect(command.checkCallback(true)).toBe(false);
+    app.workspace.getActiveFile = () => new TFile('Journal/2026-02-30.md'); expect(command.checkCallback(true)).toBe(false);
+    app.workspace.getActiveFile = () => new TFile('Journal/2026-10-13.md'); expect(command.checkCallback(true)).toBe(true);
+    const action = vi.spyOn(plugin, 'syncCurrentJournal').mockResolvedValue();
+    command.checkCallback(false); expect(action).toHaveBeenCalledTimes(1);
+    expect(ribbon.mock.calls.some(call => call[0] === 'calendar-plus')).toBe(true);
+    const tab = (plugin as unknown as Plugin).tabs[0]; (tab as any).display();
+    const toggle = tab.containerEl.querySelector('[data-name="自动附加到 Journal 日记"] input') as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    const button = [...tab.containerEl.querySelectorAll('button')].find(b => b.textContent === '同步当前日记')!;
+    expect(button.tagName).toBe('BUTTON'); button.click(); expect(action).toHaveBeenCalledTimes(2);
+    plugin.onunload();
+  });
+  it('writes main notes and existing Journals with a single remote snapshot when enabled', async () => {
+    const io = new MemoryVault(), plugin = new MemosSyncPlugin(appFor(io) as any, {} as any);
+    io.files.set('Journal/2026-10-13.md', '# 日记\n');
+    (plugin as unknown as Plugin).data = { settings: settings({ mode: 'individual', journalEnabled: true }), states: {} };
+    requestUrl.mockImplementation(async req => req.url.includes('/api/v1/memos?') ? response({ memos: [rawMemo('one', { attachments: [{ name: 'attachments/a', filename: 'a.png', type: 'image/png' }] }), rawMemo('two', { createTime: '2026-10-12T04:00:00Z' })] }) : response({}));
+    await plugin.onload(); await plugin.sync();
+    expect(requestUrl).toHaveBeenCalledTimes(2); expect(io.binaries.size).toBe(1);
+    expect(io.files.get('Journal/2026-10-13.md')).toContain('Memo one');
+    expect(io.files.has('Journal/2026-10-12.md')).toBe(false);
+    expect(io.files.has('Memos/2026-10-13 one.md')).toBe(true); expect(io.files.has('Memos/2026-10-12 two.md')).toBe(true);
+    expect(plugin.history.map(h => h.mode)).toEqual(['journal', 'sync']); expect(Object.keys(plugin.states)).toHaveLength(2);
+    const before = io.files.get('Journal/2026-10-13.md'); plugin.settings.journalEnabled = false;
+    requestUrl.mockResolvedValue(response({ memos: [rawMemo('one', { content: '新的内容' })] })); await plugin.sync();
+    expect(io.files.get('Journal/2026-10-13.md')).toBe(before);
+    plugin.onunload();
+  });
+  it('retries a failed Journal write after restart without touching the main output', async () => {
+    const io = new MemoryVault(), app = appFor(io), path = 'Journal/2026-10-13.md';
+    io.files.set(path, '# 日记\n'); app.workspace.getActiveFile = () => new TFile(path); io.failPath = path;
+    const plugin = new MemosSyncPlugin(app as any, {} as any);
+    (plugin as unknown as Plugin).data = { settings: settings({ mode: 'individual' }), states: {} };
+    requestUrl.mockResolvedValue(response({ memos: [rawMemo()] }));
+    await plugin.onload(); await plugin.syncCurrentJournal(); expect(plugin.history[0].status).toBe('partial');
+    const saved = (plugin as unknown as Plugin).data; plugin.onunload(); io.failPath = undefined;
+    const reopened = new MemosSyncPlugin(app as any, {} as any); (reopened as unknown as Plugin).data = saved;
+    await reopened.onload(); await reopened.retryLastFailures();
+    expect(io.files.get(path)).toContain('Memo one'); expect([...io.files.keys()]).toEqual([path]);
+    expect(reopened.history[0].status).toBe('success'); expect(reopened.history[1].resolved).toBe(true);
+    reopened.onunload();
+  });
+  it('previews both destinations with one virtual attachment and no real writes', async () => {
+    const io = new MemoryVault(), path = 'Journal/2026-10-13.md', plugin = new MemosSyncPlugin(appFor(io) as any, {} as any);
+    io.files.set(path, '# 日记\n');
+    (plugin as unknown as Plugin).data = { settings: settings({ mode: 'individual', journalEnabled: true }), states: {} };
+    requestUrl.mockResolvedValue(response({ memos: [rawMemo('one', { attachments: [{ name: 'attachments/a', filename: 'a.png', type: 'image/png' }] })] }));
+    await plugin.onload(); const persist = vi.spyOn(plugin, 'persist'), open = vi.spyOn(Modal.prototype, 'open'); await plugin.previewSync();
+    expect(open).toHaveBeenCalledTimes(1);
+    const preview = open.mock.instances[0] as unknown as Modal;
+    expect(preview.contentEl.textContent).toContain('下载 1 个附件');
+    expect(preview.contentEl.textContent).toContain(path);
+    expect(preview.contentEl.textContent).toContain('Memos/2026-10-13 one.md');
+    open.mockRestore();
+    expect(requestUrl).toHaveBeenCalledTimes(1); expect(io.binaries.size).toBe(0); expect([...io.files.keys()]).toEqual([path]);
+    expect(io.files.get(path)).toBe('# 日记\n'); expect(persist).not.toHaveBeenCalled(); expect(plugin.states).toEqual({});
+    plugin.onunload();
+  });
+  it('does not retarget an in-flight Journal sync when the active file changes', async () => {
+    const io = new MemoryVault(), app = appFor(io), path = 'Journal/2026-10-13.md', other = 'Journal/2026-10-12.md';
+    io.files.set(path, '# 当前日记\n'); io.files.set(other, '# 另一篇日记\n'); app.workspace.getActiveFile = () => new TFile(path);
+    const plugin = new MemosSyncPlugin(app as any, {} as any);
+    (plugin as unknown as Plugin).data = { settings: settings({ mode: 'individual' }), states: {} };
+    let release!: (value: unknown) => void;
+    requestUrl.mockImplementation(() => new Promise(resolve => { release = resolve; }));
+    await plugin.onload(); const job = plugin.syncCurrentJournal();
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    app.workspace.getActiveFile = () => new TFile(other);
+    release(response({ memos: [rawMemo()] })); await job;
+    expect(io.files.get(path)).toContain('Memo one'); expect(io.files.get(other)).toBe('# 另一篇日记\n');
+    plugin.onunload();
+  });
+  it('refuses to retry a Journal history entry against a different configured folder', async () => {
+    const io = new MemoryVault(), app = appFor(io), path = 'Journal/2026-10-13.md';
+    io.files.set(path, '# 日记\n'); app.workspace.getActiveFile = () => new TFile(path); io.failPath = path;
+    const plugin = new MemosSyncPlugin(app as any, {} as any);
+    (plugin as unknown as Plugin).data = { settings: settings({ mode: 'individual' }), states: {} };
+    requestUrl.mockResolvedValue(response({ memos: [rawMemo()] }));
+    await plugin.onload(); await plugin.syncCurrentJournal();
+    plugin.settings.journalFolder = 'OtherJournal'; requestUrl.mockClear(); await plugin.retryLastFailures();
+    expect(requestUrl).not.toHaveBeenCalled(); expect(plugin.history).toHaveLength(1); expect(io.files.get(path)).toBe('# 日记\n');
+    plugin.onunload();
+  });
+  it('rejects an additional Journal region when primary daily sync already targets the same notes', async () => {
+    const io = new MemoryVault(), app = appFor(io), path = 'Journal/2026-10-13.md';
+    io.files.set(path, '# 日记\n'); app.workspace.getActiveFile = () => new TFile(path);
+    const plugin = new MemosSyncPlugin(app as any, {} as any);
+    (plugin as unknown as Plugin).data = { settings: settings({ syncFolder: 'Journal' }), states: {} };
+    requestUrl.mockResolvedValue(response({ memos: [rawMemo()] }));
+    await plugin.onload(); await plugin.syncCurrentJournal();
+    expect(requestUrl).not.toHaveBeenCalled(); expect(io.files.get(path)).toBe('# 日记\n');
+    expect(plugin.lastMessage).toContain('主同步已经');
     plugin.onunload();
   });
   it('finds the correct renamed image by bytes even when another image has the same size', async () => {
